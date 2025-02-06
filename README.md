@@ -17,7 +17,11 @@ pip install easydict==1.10 numpy==1.26.4 pandas==1.5.3 torch==1.13.1 tqdm==4.64.
 
 ## **Data**
 
+Data is in the <https://pan.baidu.com/s/13FNCcxHFFNKdhgFF2ptYww> with the passcode 1234 
+
 The dataset should be placed in the following directory:
+
+
 
 ```
 data/{dataset}
