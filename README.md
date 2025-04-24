@@ -1,7 +1,8 @@
 
-# Missing-Sensor Forecast with Location Selection via Node Lottery Tickets
+# Missing-Sensor Forecast with Location Selection via Node-Parameter Iterative Pruning
 
-This repository contains the code for our KDD submission.
+
+This repository contains the code for our VLDB submission.
 
 ---
 
@@ -53,10 +54,10 @@ bash slurm_{dataset}.sh
 Replace `{dataset}` with the appropriate dataset name.
 
 ### **Training Modes**
-- **Train NLT with a pre-trained model:** Enable the `--pretrain` flag.  
+- **Train with a pre-trained model:** Enable the `--pretrain` flag.  
   This can significantly **improve performance**.
   
-- **Train NLT without a pre-trained model:** Disable the `--pretrain` flag.  
+- **Train without a pre-trained model:** Disable the `--pretrain` flag.  
   This **reduces training time** but may lead to a decrease in performance.
 
 ---
