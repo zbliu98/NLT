@@ -2,7 +2,7 @@
 # Spatio-temporal Multivarant Time Series Forecast with Chosen Variables
 
 
-This repository contains the code for our ICDE submission.
+This repository contains the code for our TMLR submission.
 
 ---
 
