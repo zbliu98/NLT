@@ -3,7 +3,6 @@ import numpy as np
 import os
 from .utils import printt, StandardScaler, vrange, MinMaxScaler
 from torch.utils.data import Dataset, DataLoader
-import pandas as pd
 import csv
 # ! X shape: (B, T, N, C)
 
@@ -34,7 +33,7 @@ def load_graph(pkl_filename,num_locs):
 
                 dist_matrix[start][end] = float(line[2])
                 dist_matrix[end][start] = float(line[2])
-        dist_std = np.std(dist_matrix)
+        dist_std = np.std(dist_matrix) or 1.0
 
         with open(pkl_filename, 'r') as fp:
             adj = np.zeros((n_vertex, n_vertex))
@@ -59,7 +58,7 @@ def load_graph(pkl_filename,num_locs):
                 end = int(line[1])
                 dist_matrix[start][end] = float(line[2])
                 dist_matrix[end][start] = float(line[2])
-        dist_std = np.std(dist_matrix)
+        dist_std = np.std(dist_matrix) or 1.0
 
         with open(pkl_filename, 'r') as fp:
             adj = np.zeros((n_vertex, n_vertex))
@@ -116,7 +115,7 @@ def split_data_by_ratio(data, val_ratio, test_ratio):
 def get_dataloaders_from_index_data(args,
     data_dir, tod=False, dow=False, batch_size=64,
 ):
-    if 'AQI' in data_dir:
+    if getattr(args, "dataset", os.path.basename(data_dir).upper()) == "AQI":
         data = np.load(os.path.join(data_dir, "AQI.npy")).astype(np.float32)
         data=np.expand_dims(data,-1)
         feature_list = [data]
@@ -141,14 +140,17 @@ def get_dataloaders_from_index_data(args,
         data = data[..., features]
 
     data_train, data_val, data_test = split_data_by_ratio(data, args.val_size, 1-args.train_size-args.val_size)
-    #add time window
+    for split, label in ((data_train, "train"), (data_val, "validation"), (data_test, "test")):
+        if len(split) < args.in_steps + args.out_steps:
+            raise ValueError(f"The {label} split is too short for the configured forecast window.")
+    # Add time windows separately so none straddle a split boundary.
     x_train, y_train = Add_Window_Horizon(data_train, args.in_steps, args.out_steps, False)
 
     x_val, y_val = Add_Window_Horizon(data_val, args.in_steps, args.out_steps, False)
     x_test, y_test = Add_Window_Horizon(data_test, args.in_steps, args.out_steps, False)
 
 
-    scaler = StandardScaler(mean=data_train[..., 0].mean(), std=data_train[..., 0].std())
+    scaler = StandardScaler(mean=data_train[..., 0].mean(), std=data_train[..., 0].std() or 1.0)
     x_train[..., 0] = scaler.transform(x_train[..., 0])
     x_val[..., 0] = scaler.transform(x_val[..., 0])
     x_test[..., 0] = scaler.transform(x_test[..., 0])
@@ -171,7 +173,7 @@ def get_dataloaders_from_index_data(args,
 
 
     trainset_loader = torch.utils.data.DataLoader(
-        trainset, batch_size=batch_size, shuffle=True, drop_last=True
+        trainset, batch_size=batch_size, shuffle=True
     )
     valset_loader = torch.utils.data.DataLoader(
         valset, batch_size=batch_size, shuffle=False,drop_last=False

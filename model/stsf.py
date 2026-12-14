@@ -2,8 +2,7 @@ import torch.nn as nn
 import torch
 import math
 import torch.nn.functional as F
-from torch import autograd
-import numpy as np
+from .pruning import select_active
 
 
 class SparseAttentionLayer(nn.Module):
@@ -28,65 +27,32 @@ class SparseAttentionLayer(nn.Module):
 
 
     def param_decision(self, mask, available_param_indices):
-        abs_param_matrix = torch.abs(mask)
+        active_count = available_param_indices.numel()
+        remove = math.floor(self.args.rp * active_count / self.num_heads) * self.num_heads
+        keep = max(self.num_heads, active_count - remove)
+        return select_active(mask, available_param_indices, keep)
 
-        assert mask.numel() > 0, "Mask is empty!"
-        assert len(available_param_indices) > 0, "available_param_indices is empty!"
-
-        sorted_values, sorted_indices = torch.sort(abs_param_matrix)
-        self.num_selected = int(round(self.args.rp * len(available_param_indices)))
-
-        if self.num_selected % self.num_heads != 0:
-            self.num_selected = (self.num_selected // self.num_heads) * self.num_heads
-        self.num_selected = max(self.num_selected, self.num_heads)
-
-        # select the smallest values then set 0s
-        selected_indices = sorted_indices[:self.num_selected]
-
-        new_mask = torch.ones_like(abs_param_matrix)
-        new_mask[selected_indices] = 0
-
-        new_mask = new_mask.view_as(mask)
-
-        assert new_mask.numel() > 0, "new_mask is empty!"
-        assert not torch.isnan(new_mask).any(), "new_mask contains NaN!"
-        assert new_mask.size() == mask.size(), f"new_mask size {new_mask.size()} does not match mask size {mask.size()}!"
-
-        inter_indices = torch.nonzero(new_mask).squeeze(-1).long()
-        real_indices = available_param_indices[inter_indices]
-        return real_indices
-
-    def forward(self, query, key, value,available_param_indice,param_indice=None):
-        param_mask=self.parameter_mask[available_param_indice]
-        assert available_param_indice.max() < self.parameter_mask.size(0), (
-            f"available_param_indices max value ({available_param_indice.max()}) exceeds parameter_mask size ({self.parameter_mask.size(0)})!"
+    def forward(self, query, key, value, available_param_indices, param_indices=None):
+        scores = self.parameter_mask[available_param_indices]
+        selected = (
+            self.param_decision(scores, available_param_indices)
+            if param_indices is None else param_indices
         )
-        assert available_param_indice.min() >= 0, "available_param_indices contains negative values!"
+        if not selected.numel() or selected.numel() % self.num_heads:
+            raise ValueError("The selected attention width must be divisible by num_heads.")
+        key_dim = selected.numel() // self.num_heads
 
-        if param_indice==None: #if training on current samples
-            real_indices = self.param_decision(param_mask,available_param_indice)
+        query = F.linear(query, self.FC_Q.weight[selected])
+        key = F.linear(key, self.FC_K.weight[selected])
+        value = self.FC_V(value) * self.parameter_mask
 
-        else: #if training on replayed samples
-            real_indices=param_indice
+        def split_heads(tensor):
+            return tensor.unflatten(-1, (self.num_heads, -1)).transpose(-2, -3)
 
-        assert real_indices.max() < self.FC_Q.weight.size(0), (
-            f"real_indices max value ({real_indices.max()}) exceeds FC_Q weight size ({self.FC_Q.weight.size(0)})!"
-        )
-
-        sparse_weight_q = self.FC_Q.weight[real_indices, :]
-        sparse_weight_k = self.FC_K.weight[:, real_indices]
-
-        query = F.linear(query, sparse_weight_q)
-        key = F.linear(key, sparse_weight_k.T)
-        value = self.FC_V(value)
-        key = key.transpose(-1, -2)
-        attn_score = (query @ key) / self.head_dim**0.5
-        attn_score = torch.softmax(attn_score, dim=-1)
-        out = attn_score @ value
-        out *= self.parameter_mask.unsqueeze(0).unsqueeze(0).unsqueeze(0)
-        out = self.out_proj(out)
-
-        return out,param_mask
+        query, key, value = map(split_heads, (query, key, value))
+        attention = torch.softmax(query @ key.transpose(-1, -2) / math.sqrt(key_dim), dim=-1)
+        out = (attention @ value).transpose(-2, -3).flatten(-2)
+        return self.out_proj(out), scores
 
 
 
@@ -107,10 +73,10 @@ class SelfAttentionLayer(nn.Module):
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
 
-    def forward(self, x, available_param_indice,dim=-2, param_indice=None):
+    def forward(self, x, available_param_indices, dim=-2, param_indices=None):
         x = x.transpose(dim, -2)
         residual = x
-        out,param_mask = self.attn(x, x, x,available_param_indice,param_indice)
+        out,param_mask = self.attn(x, x, x, available_param_indices, param_indices)
         out = self.dropout1(out)
         out = self.ln1(residual + out)
         residual = out
@@ -157,9 +123,7 @@ class STSF(nn.Module):
         self.spatial_embedding_dim = spatial_embedding_dim
         self.adaptive_embedding_dim = adaptive_embedding_dim
 
-        self.sensed_nodes = num_nodes // 10
-        if num_nodes % 10 != 0:
-            self.sensed_nodes += 1
+        self.sensed_nodes = getattr(args, "sensor_budget", math.ceil(num_nodes / 10))
 
         self.model_dim = (
             input_embedding_dim
@@ -211,46 +175,40 @@ class STSF(nn.Module):
             ]
         )
 
+        graph = None
         if args.adj is not None:
-            mean_values = torch.mean(args.adj, -1)
-            min_val = torch.min(mean_values)
-            max_val = torch.max(mean_values)
-            normalized_values = (mean_values - min_val) / (max_val - min_val)
-            self.data_mask = nn.Parameter(
-                normalized_values, requires_grad=True
-            )
-            self.adj = args.adj
-        else:
-            self.adj = nn.Parameter(
-                torch.randn(self.num_nodes, self.num_nodes), requires_grad=True
-            )
-            self.data_mask = nn.Parameter(
-                torch.randn(self.num_nodes), requires_grad=True
-            )
-
+            graph = args.adj.detach().clone()
+            graph.fill_diagonal_(1)
+            inv_degree = graph.sum(dim=-1).rsqrt()
+            graph = inv_degree[:, None] * graph * inv_degree[None, :]
+        self.register_buffer("adj", graph, persistent=False)
+        self.data_mask = nn.Parameter(
+            torch.randn(num_nodes) if graph is None else graph.sum(dim=-1)
+        )
         self.FC1 = nn.Linear(adaptive_embedding_dim, adaptive_embedding_dim * 4)
-        self.FC2 = nn.Linear(adaptive_embedding_dim, adaptive_embedding_dim * 4)
 
-        self.FC = nn.Linear(self.num_nodes, self.num_nodes)
-    def decision(self, mask, available_indices):
-        abs_param_matrix = torch.abs(mask)
-        flat_mask = abs_param_matrix.view(-1)
-        sorted_values, sorted_indices = torch.sort(flat_mask)
-        num_selected = max(1, int(self.args.rb * len(available_indices)))  #based on current available nodes
-        selected_indices = sorted_indices[:num_selected]
-        new_mask = torch.ones_like(flat_mask)
-        new_mask[selected_indices] = 0
-        indices = torch.nonzero(new_mask).squeeze(-1).long()
-        real_indices = available_indices[indices]
-        return real_indices
+    def decision(self, scores, available_indices):
+        count = available_indices.numel()
+        keep = max(self.sensed_nodes, count - max(1, math.floor(self.args.rb * count)))
+        return select_active(scores, available_indices, min(count, keep))
 
-    def forward(self, x, available_indices,available_param_indices,indices=None,  param_indices=None):
+    def forward(self, x, available_indices, available_param_indices, indices=None, param_indices=None):
+        if indices is None:
+            indices = self.decision(self.data_mask[available_indices], available_indices)
+        forecast, scores = self._forecast(x[:, :, indices, :], indices, available_param_indices, param_indices)
+        return forecast, self.data_mask[available_indices], scores
 
+    @torch.no_grad()
+    def predict_observed(self, x, selected_nodes, parameter_indices):
+        """Forecast all nodes from normalized inputs at the fixed sensing subset."""
+        if self.training:
+            raise ValueError("Call model.eval() before forecasting.")
+        if x.ndim != 4 or x.shape[2] != len(selected_nodes):
+            raise ValueError("Expected (batch, time, selected nodes, features) in the saved node order.")
+        return self._forecast(x, selected_nodes, parameter_indices, parameter_indices)[0]
+
+    def _forecast(self, x, indices, available_param_indices, param_indices):
         batch_size = x.shape[0]
-        data_mask = self.data_mask[available_indices]
-        if indices is None: # if training current samples
-            indices = self.decision(data_mask,available_indices)  # selected nodes based on learnable node vector: self.data_mask
-        x = x[:, :, indices, :]
 
         # embedding
         if self.tod_embedding_dim > 0:
@@ -273,8 +231,8 @@ class STSF(nn.Module):
             )
             features.append(dow_emb)
         if self.spatial_embedding_dim > 0:
-            spatial_emb = self.node_emb.expand(
-                batch_size, self.in_steps, *self.node_emb.shape
+            spatial_emb = self.node_emb[indices].expand(
+                batch_size, self.in_steps, indices.numel(), self.spatial_embedding_dim
             )
             features.append(spatial_emb)
         if self.adaptive_embedding_dim > 0:
@@ -285,44 +243,25 @@ class STSF(nn.Module):
             features.append(adp_emb)
 
         x = torch.cat(features, dim=-1)
-        count=0
-        param_mask_lists=[]
+        scores = []
+        layers = [(layer, 1) for layer in self.attn_layers_t]
+        layers += [(layer, 2) for layer in self.attn_layers_s]
+        for i, (layer, axis) in enumerate(layers):
+            selected = None if param_indices is None else param_indices[i]
+            x, layer_scores = layer(x, available_param_indices[i], dim=axis, param_indices=selected)
+            scores.append(layer_scores)
 
-        param_count=0
-        if param_indices==None: # if training on current samples
-            for attn in self.attn_layers_t:
-                x,param_mask = attn(x, available_param_indices[param_count],dim=1)
-                param_count+=1
-                param_mask_lists.append(param_mask)
-            for attn in self.attn_layers_s:
-                x,param_mask = attn(x, available_param_indices[param_count],dim=2)
-                param_count += 1
-                param_mask_lists.append(param_mask)
-        else: # if training on replayed samples
-            for attn in self.attn_layers_t:
-                x,param_mask = attn(x, available_param_indices[param_count],dim=1,param_indice=param_indices[count])
-                count+=1
-                param_count += 1
-                param_mask_lists.append(param_mask)
-            for attn in self.attn_layers_s:
-                x,param_mask = attn(x, available_param_indices[param_count],dim=2,param_indice=param_indices[count])
-                count += 1
-                param_count += 1
-                param_mask_lists.append(param_mask)
-
-        param_masks = torch.stack(param_mask_lists, 0)
-
-        # embedding-based extrapolation
-        cur_adaptive_embedding = self.FC1(self.adaptive_embedding[:, indices, :])
-        adp_g = F.gelu((torch.matmul(cur_adaptive_embedding, self.FC2(self.adaptive_embedding).transpose(1, 2))))
-        if self.args.adj is not None:
-            transfer_g = self.data_mask[indices].unsqueeze(1) * self.adj[indices]
-            adp_transfer_g = adp_g + transfer_g
-            x = torch.einsum('bnhd,nht->bntd', x, adp_transfer_g)
+        # Project both endpoints with the same learned map and propagate to all nodes.
+        embedding = self.FC1(self.adaptive_embedding)
+        bridge = F.gelu(embedding[:, indices] @ embedding.transpose(1, 2))
+        if self.adj is not None:
+            bridge = bridge + self.data_mask[indices, None] * self.adj[indices]
         else:
-            transfer_g = self.data_mask[indices].unsqueeze(1) * self.adj[indices]
-            adp_transfer_g = adp_g + transfer_g
-            x = torch.einsum('bnhd,nht->bntd', x, adp_transfer_g)
+            # The graph-free forward path uses only the learned bridge. A
+            # straight-through scale gives selected scores a forecasting gradient.
+            location_scores = self.data_mask[indices, None]
+            bridge = bridge * (1 + (location_scores - location_scores.detach()))
+        x = torch.einsum("bthd,thn->btnd", x, bridge)
 
         out = x.transpose(1, 2)
         out = out.reshape(
@@ -333,6 +272,6 @@ class STSF(nn.Module):
         )
         out = out.transpose(1, 2)
 
-        return out, data_mask,param_masks
+        return out, torch.stack(scores)
 
 

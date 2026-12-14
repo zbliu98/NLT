@@ -1,2 +1,4 @@
-cd model
-python train.py --rand_num=1 --seed=0 --dataset='PEMSBAY' --pretrain
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+python -m model.train --dataset PEMSBAY --pretrain "$@"

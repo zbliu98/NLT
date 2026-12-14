@@ -66,7 +66,7 @@ class base_Trainer(object):
 
 
 
-    def train(self):
+    def train(self, *, evaluate_test=True):
         self.model = self.model.to(self.args.DEVICE)
         wait = 0
         min_val_loss = np.inf
@@ -96,7 +96,8 @@ class base_Trainer(object):
 
         self.model.load_state_dict(best_state_dict)
         torch.save(best_state_dict, self.save)
-        self.test_offline()
+        if evaluate_test:
+            self.test_offline()
 
         return self.model
 
