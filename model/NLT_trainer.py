@@ -1,358 +1,220 @@
-import torch
-import numpy as np
-from lib.metrics import *
-from lib.utils import printt
-from lib.utils import seed_everything
 import copy
-from collections import defaultdict
-from model.stsf import SparseAttentionLayer
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from lib.metrics import All_Metrics
+from lib.utils import MaskedMAELoss, printt
+from model.pruning import pruning_schedule, select_active
 
 
 class PrioritizedReplayBuffer:
+    """Keep historical samples with their masks and inverse-loss priorities."""
 
-
-    def __init__(self, buffer_size=288 * 7, alpha=0.4):
-        """
-        Initialize the buffer.
-        :param buffer_size: Maximum size of the buffer.
-        :param alpha: Determines the level of prioritization (0 - uniform sampling, 1 - full prioritization).
-        """
-        self.buffer_size = buffer_size
+    def __init__(self, capacity, alpha, rng):
+        self.capacity = capacity
         self.alpha = alpha
-        self.num_seen_examples = 0
+        self.rng = rng
+        self.samples = []
 
-        # Buffers to store data
-        self.x_list = []
-        self.y_list = []
-        self.indices_list = []
-        self.param_indices_list = []
-        self.priorities = []
-        self.position = 0
+    def make_room(self, count):
+        """Sample and remove entries when the upcoming insertion would exceed capacity."""
+        excess = len(self.samples) + count - self.capacity
+        if excess <= 0:
+            return []
+        losses = np.array([sample[-1] for sample in self.samples], dtype=np.float64)
+        # Softmax in log space implements P(S)^alpha with P(S) = 1 / loss(S).
+        log_weights = -self.alpha * np.log(np.maximum(losses, 1e-8))
+        weights = np.exp(log_weights - log_weights.max())
+        selected = self.rng.choice(len(self.samples), excess, replace=False, p=weights / weights.sum())
+        taken = [self.samples[i] for i in selected]
+        selected = set(selected)
+        self.samples = [sample for i, sample in enumerate(self.samples) if i not in selected]
+        return taken
 
-
-
-    def add_data(self, x, y, indices, param_indices,priority=1.0):
-        for i in range(len(x)):
-            if len(self.x_list) < self.buffer_size:
-                self.x_list.append(x[i])
-                self.y_list.append(y[i])
-                self.indices_list.append(indices[i])
-                self.param_indices_list.append(param_indices[i])
-                self.priorities.append(priority)
-            else:
-                idx = np.random.randint(0, self.buffer_size)
-                self.x_list[idx] = x[i]
-                self.y_list[idx] = y[i]
-                self.indices_list[idx] = indices[i]
-                self.param_indices_list[idx] = param_indices[i]
-                self.priorities[idx] = priority
-
-    def get_data(self, num):
-        """
-        Sample a batch of data based on their priorities.
-
-        :param num: Number of samples to retrieve.
-        :return: Tensors (x, y, indices).
-        """
-        if len(self.x_list) == 0:
-            raise ValueError("Buffer is empty")
-
-        # Calculate sampling probabilities
-        priorities = np.array(self.priorities)
-        probabilities = (1.0 / priorities) ** self.alpha
-        probabilities /= probabilities.sum()
-
-        sampled_indices = np.random.choice(len(self.x_list), size=num, replace=False, p=probabilities)
-        # print(self.priorities[sampled_indices[0]],self.priorities[sampled_indices[1]],self.priorities[sampled_indices[2]])
-        x = torch.stack([self.x_list[i] for i in sampled_indices])
-        y = torch.stack([self.y_list[i] for i in sampled_indices])
-        indices = torch.stack([self.indices_list[i] for i in sampled_indices])
-        param_indices = torch.stack([self.param_indices_list[i] for i in sampled_indices])
-        # Remove the sampled items from the buffer
-        self.x_list = [self.x_list[i] for i in range(len(self.x_list)) if i not in sampled_indices]
-        self.y_list = [self.y_list[i] for i in range(len(self.y_list)) if i not in sampled_indices]
-        self.indices_list = [self.indices_list[i] for i in range(len(self.indices_list)) if i not in sampled_indices]
-        self.param_indices_list = [self.param_indices_list[i] for i in range(len(self.param_indices_list)) if i not in sampled_indices]
-        self.priorities = [self.priorities[i] for i in range(len(self.priorities)) if i not in sampled_indices]
+    def add(self, inputs, targets, variable_scores, parameter_scores, losses):
+        masks = (variable_scores.detach().cpu().clone(), parameter_scores.detach().cpu().clone())
+        for x, y, loss in zip(inputs, targets, losses, strict=True):
+            self.samples.append((x.detach().cpu().clone(), y.detach().cpu().clone(), *masks, loss))
 
 
-        return x, y, indices,param_indices
+class NLT_Trainer:
+    """Learn a nested sequence of masks for the sensing budget in Section 4.2.3."""
 
-    def update_priorities(self, indices, priorities):
-        """
-        Update priorities of specific samples.
-
-        :param indices: Indices of the samples to update.
-        :param priorities: New priorities for the samples.
-        """
-        for idx, priority in zip(indices, priorities):
-            self.priorities[idx] = priority
-
-    def is_empty(self):
-        """
-        Returns true if the buffer is empty, false otherwise.
-        """
-        return len(self.x_list) == 0
-
-    def __len__(self):
-        """
-        Return the current size of the buffer.
-        """
-        return len(self.x_list)
-
-
-class NLT_Trainer(object):
-    def __init__(self, args,criterion,optimizer,model, trainset,trainset_loader,valset_loader,
-                 testset,testset_loader,SCALER,log,clip_grad,max_epochs,early_stop,verbose,save):
-        super(NLT_Trainer, self).__init__()
-        self.args=args
+    def __init__(self, args, criterion, optimizer, model, train_loader, val_loader, test_loader, scaler, save):
+        self.args = args
         self.criterion = criterion
         self.optimizer = optimizer
         self.model = model
-        self.trainset_loader=trainset_loader
-        self.trainset = trainset
-        self.valset_loader=valset_loader
-        self.testset_loader=testset_loader
-        self.testset= testset
-        self.SCALER=SCALER
-        self.log = log
-        self.clip_grad=clip_grad
-        self.max_epochs=max_epochs
-        self.early_stop=early_stop
-        self.verbose=verbose
-        self.save=save
-        self.ind_seed=0
-        self.model_dim=self.args.input_embedding_dim+self.args.tod_embedding_dim+self.args.dow_embedding_dim\
-                  +self.args.spatial_embedding_dim+self.args.adaptive_embedding_dim
+        self.train_loader = train_loader
+        self.val_loader = val_loader
+        self.test_loader = test_loader
+        self.scaler = scaler
+        self.save = Path(save)
+        self.layers = [layer.attn for layer in (*model.attn_layers_t, *model.attn_layers_s)]
+        self.rng = np.random.default_rng(args.seed)
+
+    def _scores(self, nodes, parameters):
+        return self.model.data_mask[nodes], torch.stack(
+            [layer.parameter_mask[indices] for layer, indices in zip(self.layers, parameters)]
+        )
+
+    def _select(self, scores, param_scores, nodes, parameters, keep_nodes, keep_width):
+        selected = select_active(scores, nodes, keep_nodes)
+        selected_params = torch.stack(
+            [select_active(score, active, keep_width) for score, active in zip(param_scores, parameters)]
+        )
+        return selected, selected_params
+
+    def _predict(self, x, nodes, parameters, selected, selected_params):
+        output = self.model(x, nodes, parameters, selected, selected_params)[0]
+        return self.scaler.inverse_transform(output)
+
+    def _sample_losses(self, prediction, target):
+        errors = (prediction.detach() - target).abs().flatten(1)
+        if isinstance(self.criterion, MaskedMAELoss):
+            valid = target.flatten(1) != 0
+            losses = errors.masked_fill(~valid, 0).sum(dim=1) / valid.sum(dim=1).clamp_min(1)
+        else:
+            losses = errors.mean(dim=1)
+        return losses.cpu().tolist()
+
+    @staticmethod
+    def _regularizer(scores, sample_count):
+        count = min(scores.shape[-1], sample_count)
+        locations = torch.randperm(scores.shape[-1], device=scores.device)[:count]
+        return scores[..., locations].abs().sum()
+
+    def train_one_epoch(self, nodes, parameters, keep_nodes, keep_width, buffer):
+        self.model.train()
+        total = 0.0
+        for x, y in self.train_loader:
+            x = x.to(self.args.DEVICE)
+            y = y[..., :1].to(self.args.DEVICE)
+            self.optimizer.zero_grad()
+            scores, param_scores = self._scores(nodes, parameters)
+            selected, selected_params = self._select(
+                scores, param_scores, nodes, parameters, keep_nodes, keep_width
+            )
+            prediction = self._predict(x, nodes, parameters, selected, selected_params)
+            loss = self.criterion(prediction, y)
+
+            if self.args.gamma2 and self.args.rand_num:
+                loss = loss + self.args.gamma2 * self._regularizer(scores, self.args.rand_num)
+            if self.args.gamma3 and self.args.param_rand_num:
+                loss = loss + self.args.gamma3 * self._regularizer(param_scores, self.args.param_rand_num)
+
+            count = min(len(x), self.args.replay_samples, buffer.capacity)
+            if count and self.args.gamma1:
+                replay_losses = []
+                for old_x, old_y, old_scores, old_param_scores, _ in buffer.make_room(count):
+                    replay_nodes, replay_params = self._select(
+                        old_scores.to(x.device), old_param_scores.to(x.device),
+                        nodes, parameters, keep_nodes, keep_width
+                    )
+                    replay_prediction = self._predict(
+                        old_x[None].to(x.device), nodes, parameters, replay_nodes, replay_params
+                    )
+                    replay_losses.append(self.criterion(replay_prediction, old_y[None].to(x.device)))
+                if replay_losses:
+                    loss = loss + self.args.gamma1 * torch.stack(replay_losses).mean()
+                buffer.add(
+                    x[:count], y[:count], scores, param_scores,
+                    self._sample_losses(prediction[:count], y[:count])
+                )
+
+            loss.backward()
+            self.optimizer.step()
+            total += loss.item()
+
+        if not len(self.train_loader):
+            raise ValueError("The training split is empty. Check the input data and window sizes.")
+        return total / len(self.train_loader)
 
     @torch.no_grad()
-    def eval_model(self,available_indices,inter_loc_indices,available_param_indices,inter_param_indices):
+    def _evaluate(self, loader, selected_nodes, selected_params, *, report_metrics=False):
         self.model.eval()
-        batch_loss_list = []
-        for x_batch, y_batch in self.valset_loader:
-            x_batch = x_batch.to(self.args.DEVICE)
-            y_batch = y_batch.to(self.args.DEVICE)
-            out_batch,mask,_ = self.model(x_batch,available_indices,available_param_indices,inter_loc_indices,inter_param_indices)
-            out_batch = self.SCALER.inverse_transform(out_batch)
-            loss = self.criterion(out_batch, y_batch[..., :1])
-            batch_loss_list.append(loss.item())
+        total = 0.0
+        predictions, targets = [], []
+        for x, y in loader:
+            # Only the fixed sensing subset is passed into the forecaster.
+            x = x.to(self.args.DEVICE)[:, :, selected_nodes, :]
+            y = y[..., :1].to(self.args.DEVICE)
+            prediction = self.scaler.inverse_transform(self.model.predict_observed(x, selected_nodes, selected_params))
+            total += self.criterion(prediction, y).item() * len(y)
+            if report_metrics:
+                predictions.append(prediction.cpu())
+                targets.append(y.cpu())
+        if not len(loader.dataset):
+            raise ValueError("The evaluation split is empty. Check the input data and window sizes.")
+        if not report_metrics:
+            return total / len(loader.dataset)
 
-        return np.mean(batch_loss_list)
+        mae, rmse, mape, _ = All_Metrics(
+            torch.cat(predictions), torch.cat(targets), self.args.mask_num_1, self.args.mask_num_2
+        )
+        return {"mae": float(mae), "rmse": float(rmse), "mape_percent": float(mape) * 100}
 
+    def train(self, *, validation_only=False):
+        nodes = torch.arange(self.model.num_nodes, device=self.args.DEVICE)
+        parameters = torch.arange(self.model.model_dim, device=self.args.DEVICE).repeat(len(self.layers), 1)
+        stages = pruning_schedule(
+            self.model.num_nodes, self.model.model_dim, self.args.sensor_budget,
+            self.args.rb, self.args.rp, self.model.num_heads
+        )
+        for stage, (keep_nodes, keep_width) in enumerate(stages, start=1):
+            buffer = PrioritizedReplayBuffer(self.args.buffer_size, self.args.alpha, self.rng)
+            best_loss = float("inf")
+            best = None
+            for epoch in range(self.args.prune_epochs):
+                loss = self.train_one_epoch(nodes, parameters, keep_nodes, keep_width, buffer)
+                with torch.no_grad():
+                    selected_nodes, selected_params = self._select(
+                        *self._scores(nodes, parameters), nodes, parameters, keep_nodes, keep_width
+                    )
+                val_loss = self._evaluate(self.val_loader, selected_nodes, selected_params)
+                if val_loss < best_loss:
+                    best_loss = val_loss
+                    best = (
+                        selected_nodes, selected_params, copy.deepcopy(self.model.state_dict()),
+                        copy.deepcopy(self.optimizer.state_dict())
+                    )
+                printt(
+                    f"VIP stage {stage}, epoch {epoch + 1}: nodes={keep_nodes}, "
+                    f"key dimensions={keep_width}, train loss={loss:.6f}, val MAE={val_loss:.6f}"
+                )
+            if best is None:
+                raise RuntimeError(f"No finite validation loss in pruning stage {stage}.")
+            nodes, parameters, best_state, best_optimizer_state = best
+            self.model.load_state_dict(best_state)
+            self.optimizer.load_state_dict(best_optimizer_state)
 
-    def loc_decision(self, mask, available_indices):
-        abs_param_matrix = torch.abs(mask)
-        sorted_values, indices = torch.sort(abs_param_matrix)
-        num_selected = max(1, int(self.args.rb * len(available_indices)))  #based on current available nodes
-        selected_indices = indices[:num_selected]
-        new_mask = torch.ones_like(abs_param_matrix)
-        new_mask[selected_indices] = 0
-        new_mask = new_mask.view_as(mask)
-        indices = torch.nonzero(new_mask).squeeze(-1).long()
-        real_indices=available_indices[indices]
-        return real_indices
-
-    def param_decision(self, mask, available_param_indices):
-        abs_param_matrix = torch.abs(mask)
-        num_selected = int(round(self.args.rp * len(available_param_indices))) #based on current available parameters
-        if num_selected % self.args.num_heads != 0:
-            num_selected = (num_selected // self.args.num_heads) * self.args.num_heads
-        num_selected = max(num_selected, 1)
-        sorted_values, sorted_indices = torch.sort(abs_param_matrix)
-        selected_indices = sorted_indices[:num_selected]
-        new_mask = torch.ones_like(abs_param_matrix)
-        new_mask[selected_indices] = 0
-        new_mask = new_mask.view_as(mask)
-        indices = torch.nonzero(new_mask).squeeze(-1).long()
-        real_indices=available_param_indices[indices]
-        return real_indices
-
-
-    def train_one_epoch(
-        self,available_indices,available_param_indices):
-        self.model.train()
-
-        total_loss=0
-        id=0
-        last_param_indices=torch.ones_like(torch.arange(self.model_dim), dtype=torch.bool).to(self.args.DEVICE)
-        last_indices=torch.ones_like(torch.arange(self.args.num_nodes), dtype=torch.bool).to(self.args.DEVICE)
-        for param_name, param in self.model.named_parameters():
-            if "data_mask" in param_name:
-                param.requires_grad = True
-        for module in self.model.modules():
-            if isinstance(module, SparseAttentionLayer):
-                if hasattr(module, "parameter_mask"):
-                    if isinstance(module.parameter_mask, torch.nn.Parameter):
-                        module.parameter_mask.requires_grad = True
-        for id, batch in enumerate(self.trainset_loader):
-            list_loc =torch.arange(self.args.num_nodes)
-            X, target = batch
-            self.optimizer.zero_grad()
-            X = X.to(self.args.DEVICE)
-            target = target.to(self.args.DEVICE)
-            label = target[..., :1]
-            output,inter_loc_mask,inter_param_masks = self.model(X,available_indices,available_param_indices)
-            real_loc_indices = self.loc_decision(inter_loc_mask, available_indices)
-            real_param_indices=[]
-            for i in range(6):
-                real_param_indices.append(self.param_decision(inter_param_masks[i],available_param_indices[i]))
-            real_param_indices=torch.stack(real_param_indices,0)
-            output = self.SCALER.inverse_transform(output)
-            loss = self.criterion(output, label)  # main loss L_{main}
-
-            #add to buffer
-            self.buffer.add_data(X[:3], label[:3], inter_loc_mask.unsqueeze(0).repeat(X[:3].shape[0], 1),inter_param_masks.repeat(X[:3].shape[0], 1,1),loss.detach().cpu())
-
-            self.ind_seed+=1
-            seed_everything(self.ind_seed)
-            random_idx = torch.randint(0, self.args.num_nodes, (self.args.rand_num,))
-            param_random_idx = torch.randint(0, self.model_dim, (self.args.rand_num*2,))
-            seed_everything(self.args.seed)
-
-            # in practice, we only randomly optimize the learnable node vector when the selected nodes are same as the ones in the last batch
-            if torch.equal(last_indices,real_loc_indices):
-                rand_loss=sum(torch.abs(self.model.data_mask[list_loc[random_idx]]))
-                loss += rand_loss
-            count=0
-
-            # only optimize the learnable parameter vector when the selected parameters are same as the ones in the last batch
-            if torch.equal(last_param_indices, real_param_indices):
-                # find all attention layers
-                for module in self.model.modules():
-                    if isinstance(module, SparseAttentionLayer):
-                        if hasattr(module, "parameter_mask"):
-                            count+=1
-                            l1_loss = torch.sum(torch.abs(module.parameter_mask))
-                loss += l1_loss/1000
-
-            #Prioritized Ticket Replay (PTR)
-            if (not self.buffer.is_empty()) and id >= 1:
-                # replay from buffer
-                buff_x, buff_y, buff_loc_masks,buff_param_masks= self.buffer.get_data(3)
-                avg_buff_loc_mask=torch.mean(buff_loc_masks,0)
-                real_buff_loc_indices=self.loc_decision(avg_buff_loc_mask,available_indices)
-                avg_buff_param_mask = torch.mean(buff_param_masks, 0)
-                real_buff_param_indices=[]
-                for i in range(6):
-                    real_buff_param_indices.append(self.param_decision(avg_buff_param_mask[i],available_param_indices[i]))
-                real_buff_param_indices=torch.stack(real_buff_param_indices,0)
-                out,_,_ = self.model(buff_x,available_indices,available_param_indices,real_buff_loc_indices,real_buff_param_indices)
-                out = self.SCALER.inverse_transform(out)
-                loss += 0.2* self.criterion(out, buff_y)
-
-            last_indices = real_loc_indices
-            last_param_indices = real_param_indices
-            loss.backward()
-            self.optimizer.step()
-            total_loss += loss.item()
-
-
-        train_epoch_loss = total_loss / (id + 1)
-        return train_epoch_loss,real_loc_indices,real_param_indices
-
-
-    def train_one_epoch_static(
-        self,available_indices,available_param_indices,flag):
-        self.model.train()
-        total_loss=0
-        id=0
-        if flag is False:
-            for param_name, param in self.model.named_parameters():
-                if "data_mask" in param_name:
-                    param.requires_grad = False
-            for module in self.model.modules():
-                if isinstance(module, SparseAttentionLayer):
-                    if hasattr(module, "parameter_mask"):
-                        if isinstance(module.parameter_mask, torch.nn.Parameter):
-                            module.parameter_mask.requires_grad = False
-        else:
-            for param_name, param in self.model.named_parameters():
-                if "data_mask" in param_name:
-                    param.requires_grad = True
-            for module in self.model.modules():
-                if isinstance(module, SparseAttentionLayer):
-                    if hasattr(module, "parameter_mask"):
-                        if isinstance(module.parameter_mask, torch.nn.Parameter):
-                            module.parameter_mask.requires_grad = True
-
-        for id, batch in enumerate(self.trainset_loader):
-            X, target = batch
-            self.optimizer.zero_grad()
-            X = X.to(self.args.DEVICE)
-            target = target.to(self.args.DEVICE)
-            label = target[..., :1]
-            output,_,_ = self.model(X,available_indices,available_param_indices)
-            output = self.SCALER.inverse_transform(output)
-            loss = self.criterion(output, label)
-            loss.backward()
-            self.optimizer.step()
-            total_loss += loss.item()
-        train_epoch_loss = total_loss / (id + 1)
-        return train_epoch_loss
-
-
-    def train(self):
-        self.model = self.model.to(self.args.DEVICE)
-        available_indices = torch.arange(self.args.num_nodes).to(self.args.DEVICE)
-        available_param_indices = torch.arange(self.model_dim).to(self.args.DEVICE)
-        available_param_indices = available_param_indices.unsqueeze(0).repeat(6, 1)
-
-        while True: # USS iteration
-            wait = 0
-            min_val_loss = np.inf
-            self.buffer = PrioritizedReplayBuffer()
-            for epoch in range(1, 2):  # increase the epoch if needed
-
-                # available_indices: remained nodes for k-th iteration of USS
-                # available_param_indices: remained dimensions of parameters for k-th iteration of USS
-                train_loss, real_loc_indices, real_param_indices = self.train_one_epoch(available_indices,
-                                                                                          available_param_indices)
-
-                # freeze the learnable node and parameter vector might lead to a better performance
-                train_loss = self.train_one_epoch_static(available_indices, available_param_indices,
-                                                             False)
-
-                val_loss = self.eval_model(available_indices, real_loc_indices, available_param_indices,
-                                           real_param_indices)
-
-                if val_loss < min_val_loss:
-                    min_val_loss = val_loss
-                    best_indices = real_loc_indices
-                    best_param_indices = real_param_indices
-                    best_state_dict = copy.deepcopy(self.model.state_dict())
-                else:
-                    wait += 1
-                    if wait >= self.early_stop:
-                        break
-
-            self.model.load_state_dict(best_state_dict)
-            torch.save(best_state_dict, self.save)
-            self.test_offline(available_indices,best_indices,available_param_indices,best_param_indices)
-
-            # obtain the selected node and parameters
-            available_indices = copy.deepcopy(best_indices)
-            available_param_indices = copy.deepcopy(best_param_indices)
-            print("Node sparsity:", round(1-len(available_indices)/self.args.num_nodes,4))
-            print("Param sparsity:", round(1 - len(available_param_indices[0]) / self.model_dim,4))
-
-            # exit when the rest nodes less than 1
-            if len(available_indices) <= 1:
-                break
-
-    def test_offline(self,available_indices,real_loc_indices,available_param_indices,real_param_indices):
+        self.model.data_mask.requires_grad_(False)
+        for layer in self.layers:
+            layer.parameter_mask.requires_grad_(False)
         self.model.eval()
-        y_pred = []
-        y_true = []
-        with torch.no_grad():
-            for x_batch, y_batch in self.testset_loader:
-                x_batch = x_batch.to(self.args.DEVICE)
-                y_batch = y_batch[..., :1].to(self.args.DEVICE)
-                out_batch,_,_ = self.model(x_batch,available_indices,available_param_indices,real_loc_indices,real_param_indices)
-                out_batch = self.SCALER.inverse_transform(out_batch)
-                y_true.append(y_batch)
-                y_pred.append(out_batch)
-            y_true = torch.cat(y_true, dim=0)
-            y_pred = torch.cat(y_pred, dim=0)
-        mae, rmse, mape, _ = All_Metrics(y_pred, y_true, self.args.mask_num_1, self.args.mask_num_2)
-        printt("Average Horizon, MAE: {:.2f}, RMSE: {:.2f}, MAPE: {:.4f}%".format(
-            mae, rmse, mape * 100))
+        torch.save(self.model.state_dict(), self.save)
+        metadata = {
+            "dataset": self.args.dataset,
+            "seed": self.args.seed,
+            "pretrained": self.args.pretrain,
+            "sensor_budget": self.args.sensor_budget,
+            "selected_nodes": nodes.tolist(),
+            "parameter_indices": parameters.tolist(),
+            "model_args": dict(self.args.model_args),
+            "settings": {key: self.args[key] for key in (
+                "rb", "rp", "lr", "batch_size", "buffer_size", "alpha", "gamma1", "gamma2", "gamma3",
+                "rand_num", "param_rand_num", "replay_samples", "prune_epochs",
+            )},
+            "scaler": {"mean": float(self.scaler.mean), "std": float(self.scaler.std)},
+            "validation_mae": best_loss,
+        }
+        if not validation_only:
+            metadata["test_metrics"] = self._evaluate(self.test_loader, nodes, parameters, report_metrics=True)
+            printt("Final test metrics:", metadata["test_metrics"])
+        self.save.with_name(f"{self.save.stem}-selection.json").write_text(
+            json.dumps(metadata, indent=2) + "\n"
+        )
+        return self.model

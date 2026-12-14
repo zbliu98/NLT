@@ -44,8 +44,8 @@ AQI:
   in_steps: 12
   out_steps: 12
 
-  train_size: 0.7
-  val_size: 0.15
+  train_size: 0.6
+  val_size: 0.2
 
   time_of_day: True
   day_of_week: True
